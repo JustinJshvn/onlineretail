@@ -1794,6 +1794,16 @@ class ShopApp(tk.Tk):
         table = spec["table"]
         if table not in ROLE_PERMISSIONS.get(self.role, []):
             return False
+        if table == "User":
+            if self.role == "Administrator" and mode == "delete" and pk_values:
+                row = fetch_row(self.db, spec, pk_values)
+
+                return (
+                    row is not None
+                    and row["user_role"] in ("Buyer", "Seller")
+                )
+
+            return False
         if table == "Product":
             if self.role == "Administrator":
                 return mode == "edit"
