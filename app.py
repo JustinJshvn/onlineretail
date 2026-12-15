@@ -2,6 +2,8 @@ import re
 import sqlite3
 import threading
 import tkinter as tk
+import hashlib
+import secrets  
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -139,7 +141,7 @@ LOOKUPS = {
     """,
     "orders": """
         SELECT o.order_id AS id,
-               'Order #' || o.order_id || ' — ' || bu.full_name || ' / ' || s.store_name AS label
+            'Order #' || o.order_id || ' — ' || bu.full_name || ' / ' || s.store_name AS label
         FROM "Order" o
         JOIN Buyer b ON b.buyer_id = o.buyer_id
         JOIN "User" bu ON bu.user_id = b.buyer_id
@@ -440,6 +442,35 @@ def qident(name):
         raise ValueError(name)
     return f'"{name}"'
 
+def hash_password(password):
+    salt = secrets.token_hex(16)
+
+    hashed = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode(),
+        bytes.fromhex(salt),
+        600000
+    ).hex()
+
+    return f"{salt}${hashed}"
+
+def verify_password(password, stored_password):
+    try:
+        salt, stored_hash = stored_password.split("$")
+
+        calculated_hash = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode(),
+            bytes.fromhex(salt),
+            600000
+        ).hex()
+
+        return secrets.compare_digest(
+            calculated_hash, stored_hash
+        )
+
+    except (ValueError, TypeError):
+        return False
 
 def connect():
     conn = sqlite3.connect(DB_PATH)
@@ -530,14 +561,14 @@ def seed(conn):
         INSERT INTO Order_item (order_id, product_id, quantity, unit_price_at_purchase)
         VALUES (?, ?, ?, ?)
         """,
-        [(order1, mouse, 2, "150000.00"), (order1, cable, 1, "25000.00"), (order2, shirt, 1, "89000.00")],
+        [(order1, mouse, 2, "150000.00"), (order2, shirt, 1, "89000.00")],
     )
     conn.executemany(
         """
         INSERT INTO Payment (order_id, payment_method, amount_paid, payment_status)
         VALUES (?, ?, ?, ?)
         """,
-        [(order1, "Bank Transfer", "325000.00", "Completed"), (order2, "Cash", "89000.00", "Pending")],
+        [(order1, "Bank Transfer", "300000.00", "Completed"), (order2, "Cash", "89000.00", "Pending")],
     )
     conn.executemany(
         """
@@ -546,9 +577,25 @@ def seed(conn):
         """,
         [
             (order1, "TRK001", "Jl. Merdeka 10, Jakarta", "Shipped"),
-            (order2, None, "Jl. Sudirman 5, Bandung", "Preparing"),
+
         ],
     )
+
+def migrate_passwords(conn):
+    users = conn.execute(
+        'SELECT user_id, password FROM "User"'
+    ).fetchall()
+
+    for user in users:
+        password = user["password"]
+
+        if not re.fullmatch(r"[0-9a-f]{32}\$[0-9a-f]{64}", password):
+            hashed = hash_password(password)
+
+            conn.execute(
+                'UPDATE "User" SET password = ? WHERE user_id = ?',
+                (hashed, user["user_id"])
+            )
 
 
 def ensure_db():
@@ -563,6 +610,9 @@ def ensure_db():
             count = conn.execute('SELECT COUNT(*) FROM "User"').fetchone()[0]
             if count == 0:
                 seed(conn)
+
+            migrate_passwords(conn)
+
             conn.commit()
         except Exception:
             conn.rollback()
@@ -571,6 +621,107 @@ def ensure_db():
             conn.close()
         _db_ready = True
 
+def authenticate(email, password):
+    conn = connect()
+
+    try:
+        user = conn.execute(
+            'SELECT * FROM "User" WHERE email = ?',
+            (email.strip(),)
+        ).fetchone()
+
+        if user is None:
+            return None
+
+        if not verify_password(password, user["password"]):
+            return None
+
+        return user
+
+    finally:
+        conn.close()
+def register_user(full_name, email, password, phone_number,
+                  role, shipping_address="", store_name="",
+                  bank_account_number=""):
+
+    full_name = full_name.strip()
+    email = email.strip().lower()
+    phone_number = phone_number.strip()
+    shipping_address = shipping_address.strip()
+    store_name = store_name.strip()
+    bank_account_number = bank_account_number.strip()
+
+    if not full_name or not email or not password:
+        raise ValueError("Please fill in all required fields.")
+
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise ValueError("Invalid email address.")
+
+    if len(password) < 8:
+        raise ValueError("Password must contain at least 8 characters.")
+
+    if role not in ("Buyer", "Seller"):
+        raise ValueError("Invalid user role.")
+
+    if role == "Buyer" and not shipping_address:
+        raise ValueError("Shipping address is required.")
+
+    if role == "Seller" and not (store_name and bank_account_number):
+        raise ValueError("Store name and bank account number are required.")
+
+    conn = connect()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        existing_user = conn.execute(
+            'SELECT user_id FROM "User" WHERE LOWER(email) = ?',
+            (email,)
+        ).fetchone()
+
+        if existing_user:
+            raise ValueError("Email is already registered.")
+
+        cursor = conn.execute(
+            '''
+            INSERT INTO "User"
+            (full_name, email, password, phone_number, user_role)
+            VALUES (?, ?, ?, ?, ?)
+            ''',
+            (full_name, email, hash_password(password),
+            phone_number or None, role)
+        )
+
+        user_id = cursor.lastrowid
+
+        if role == "Buyer":
+            conn.execute(
+                '''
+                INSERT INTO Buyer (buyer_id, shipping_address)
+                VALUES (?, ?)
+                ''',
+                (user_id, shipping_address)
+            )
+
+        elif role == "Seller":
+            conn.execute(
+                '''
+                INSERT INTO Seller
+                (seller_id, store_name, bank_account_number)
+                VALUES (?, ?, ?)
+                ''',
+                (user_id, store_name, bank_account_number)
+            )
+
+        conn.commit()
+        return user_id
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
 
 def form_columns(spec, mode):
     columns = []
@@ -614,6 +765,9 @@ def options_for(db, spec, col, keep_ids):
 
 
 def display_text(value, col, maps):
+    if col["name"] == "password":
+        return "********"
+    
     if value is None or value == "":
         return "—"
     if col["input"] == "lookup":
@@ -660,6 +814,11 @@ def fetch_row(db, spec, pk_values):
 def values_from_row(row, spec):
     values = {}
     for col in form_columns(spec, "edit"):
+
+        if col["name"] == "password":
+            values[col["name"]] = ""
+            continue
+
         raw = row[col["name"]]
         if raw is None:
             values[col["name"]] = ""
@@ -688,6 +847,22 @@ def parse_submission(spec, values, mode, db, saved_values):
         raw = values.get(col["name"], "").strip()
         label = col["label"]
         kind = col["input"]
+
+        if col["name"] == "password":
+            raw = values.get(col["name"], "")
+
+            if mode == "edit" and raw == "":
+                continue
+
+            if len(raw) < 8:
+                errors.append(
+                    "Password must contain at least 8 characters."
+                )
+            else:
+                cleaned[col["name"]] = hash_password(raw)
+
+            continue
+
         if kind == "choice":
             if raw not in col["choices"]:
                 errors.append(f"{label} is not a valid choice.")
@@ -845,32 +1020,258 @@ def pk_info(row, spec, maps):
     return info
 
 
-def list_rows(db, spec, query):
+def list_rows(db, spec, query, current_user):
     maps = load_maps(db, spec)
     order = ", ".join(qident(name) for name in spec["pk"])
+
+    role = current_user["user_role"]
+    user_id = current_user["user_id"]
+    table = spec["table"]
+
+    if table not in ROLE_PERMISSIONS.get(role, []):
+        return [], 0
+
+    where = ""
+    params = []
+
+    if role == "Buyer":
+        if table == "Product":
+            where = "WHERE approval_status = 'Approved'"
+
+        elif table == "Order":
+            where = "WHERE buyer_id = ?"
+            params = [user_id]
+
+        elif table in ("Order_item", "Payment", "Shipment"):
+            where = """
+                WHERE order_id IN (
+                    SELECT order_id FROM "Order"
+                    WHERE buyer_id = ?
+                )
+            """
+            params = [user_id]
+
+    elif role == "Seller":
+        if table == "Product":
+            where = "WHERE seller_id = ?"
+            params = [user_id]
+
+        elif table == "Order":
+            where = "WHERE seller_id = ?"
+            params = [user_id]
+
+        elif table in ("Order_item", "Payment", "Shipment"):
+            where = """
+                WHERE order_id IN (
+                    SELECT order_id FROM "Order"
+                    WHERE seller_id = ?
+                )
+            """
+            params = [user_id]
+
     stored = db.execute(
-        f"SELECT * FROM {qident(spec['table'])} ORDER BY {order}"
+        f"SELECT * FROM {qident(table)} {where} ORDER BY {order}",
+        params
     ).fetchall()
+
     rows = []
     needle = query.lower()
+
     for stored_row in stored:
         cells = []
         haystack = []
+
         for col in spec["columns"]:
             text = display_text(stored_row[col["name"]], col, maps)
             cells.append({"text": text, "kind": col["input"]})
+
+            if col["name"] == "password":
+                continue
+
             haystack.append(text)
-            haystack.append("" if stored_row[col["name"]] is None else str(stored_row[col["name"]]))
+            haystack.append(
+                "" if stored_row[col["name"]] is None
+                else str(stored_row[col["name"]])
+            )
+
         if needle and needle not in " ".join(haystack).lower():
             continue
-        rows.append({"pk": pk_path(stored_row, spec), "cells": cells})
+
+        rows.append({
+            "pk": pk_path(stored_row, spec),
+            "cells": cells
+        })
+
     return rows, len(stored)
+
+def product_form_spec(spec, role):
+    names = ({"category_id", "product_name", "description", "price", "stock_quantity"}
+             if role == "Seller" else {"approval_status"})
+    return dict(spec, columns=[c for c in spec["columns"] if c["name"] in names or c["name"] in spec["pk"]])
+
+
+def save_product(db, user, mode, values, pk_values=None):
+    role = user["user_role"]
+    uid = user["user_id"]
+    spec = TABLE_BY_KEY["products"]
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if role == "Seller" and mode in ("add", "edit"):
+            if set(values) != {"category_id", "product_name", "description", "price", "stock_quantity"}:
+                raise ValueError("Invalid product fields.")
+            if Decimal(values["price"]) <= 0 or values["stock_quantity"] < 0:
+                raise ValueError("Price must be positive and stock cannot be negative.")
+            cleaned = dict(values, approval_status="Pending", approved_by=None)
+            if mode == "add":
+                insert_row(db, spec, dict(cleaned, seller_id=uid))
+            else:
+                row = fetch_row(db, spec, pk_values)
+                if row is None or row["seller_id"] != uid:
+                    raise ValueError("You can only edit your own products.")
+                update_row(db, spec, cleaned, pk_values)
+        elif role == "Administrator" and mode == "edit":
+            if set(values) != {"approval_status"} or values["approval_status"] not in ("Pending", "Approved", "Rejected"):
+                raise ValueError("Invalid approval status.")
+            row = fetch_row(db, spec, pk_values)
+            if row is None:
+                raise ValueError("Product not found.")
+            status = values["approval_status"]
+            if status == "Approved" and (Decimal(row["price"]) <= 0 or row["stock_quantity"] < 0):
+                raise ValueError("Invalid product price or stock.")
+            update_row(db, spec, dict(approval_status=status, approved_by=None if status == "Pending" else uid), pk_values)
+        else:
+            raise ValueError("Access denied.")
+
+
+def order_total(db, oid):
+    rows = db.execute("SELECT quantity, unit_price_at_purchase FROM Order_item WHERE order_id=?", (oid,)).fetchall()
+    if not rows:
+        raise ValueError("Order has no items.")
+    return sum((Decimal(r[1])*r[0] for r in rows), Decimal(0))
+
+
+def create_order(db, user, items):
+    if user["user_role"] != "Buyer" or not items:
+        raise ValueError("Buyer and at least one product required.")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        products = []
+        for pid, qty in items.items():
+            row = db.execute("SELECT * FROM Product WHERE product_id=?", (pid,)).fetchone()
+            if not row or row["approval_status"] != "Approved" or type(qty) is not int or qty <= 0 or qty > row["stock_quantity"] or Decimal(row["price"]) <= 0:
+                raise ValueError("Invalid product, quantity or insufficient stock.")
+            products.append((row, qty))
+        sellers = {r["seller_id"] for r,q in products}
+        if len(sellers) != 1:
+            raise ValueError("All products must belong to one seller.")
+        oid = db.execute('INSERT INTO "Order" (buyer_id,seller_id) VALUES (?,?)', (user["user_id"], sellers.pop())).lastrowid
+        for r,q in products:
+            db.execute("INSERT INTO Order_item VALUES (?,?,?,?)", (oid,r["product_id"],q,r["price"]))
+            db.execute("UPDATE Product SET stock_quantity=stock_quantity-? WHERE product_id=?", (q,r["product_id"]))
+        return oid
+
+
+def completed(db, oid):
+    return db.execute("SELECT 1 FROM Payment WHERE order_id=? AND payment_status='Completed'", (oid,)).fetchone() is not None
+
+
+def save_transaction(db, user, table, mode, values, pk):
+    role, uid = user["user_role"], user["user_id"]
+    spec = next(x for x in TABLES if x["table"] == table)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        old = fetch_row(db,spec,pk) if mode == "edit" else None
+        if mode == "edit" and old is None:
+            raise ValueError("Record not found.")
+        oid = old["order_id"] if old else values.get("order_id")
+        order = db.execute('SELECT * FROM "Order" WHERE order_id=?',(oid,)).fetchone()
+        if not order:
+            raise ValueError("Order not found.")
+        if table == "Payment" and role == "Buyer" and mode == "add" and order["buyer_id"] == uid:
+            if completed(db,oid) or db.execute("SELECT 1 FROM Payment WHERE order_id=? AND payment_status='Pending'",(oid,)).fetchone():
+                raise ValueError("Order already has a pending or completed payment.")
+            insert_row(db,spec,dict(order_id=oid,payment_method=values["payment_method"],amount_paid=str(order_total(db,oid)),payment_status="Pending"))
+        elif table == "Payment" and role == "Administrator" and mode == "edit":
+            status = values["payment_status"]
+            if old["payment_status"] != "Pending" or status not in ("Completed","Failed"):
+                raise ValueError("Only pending payments can be completed or failed.")
+            if status == "Completed" and (completed(db,oid) or Decimal(old["amount_paid"]) != order_total(db,oid)):
+                raise ValueError("Duplicate payment or incorrect amount.")
+            update_row(db,spec,dict(payment_status=status),pk)
+        elif table == "Shipment" and role == "Seller" and order["seller_id"] == uid:
+            if not completed(db,oid):
+                raise ValueError("Payment must be verified first.")
+            if mode == "add":
+                address = db.execute("SELECT shipping_address FROM Buyer WHERE buyer_id=?",(order["buyer_id"],)).fetchone()[0]
+                insert_row(db,spec,dict(order_id=oid,shipping_address=address,shipping_status="Preparing",tracking_number=values.get("tracking_number")))
+            else:
+                status = values["shipping_status"]
+                stages = ["Preparing","Shipped","Delivered"]
+                if stages.index(status) not in (stages.index(old["shipping_status"]), stages.index(old["shipping_status"])+1):
+                    raise ValueError("Invalid shipment status transition.")
+                if status != "Preparing" and not values.get("tracking_number"):
+                    raise ValueError("Tracking number required.")
+                update_row(db,spec,dict(shipping_status=status,tracking_number=values.get("tracking_number")),pk)
+        else:
+            raise ValueError("Access denied.")
+
+
+def transaction_spec(spec, role, mode):
+    if spec["table"] == "Payment":
+        names = {"order_id","payment_method"} if mode == "add" else {"payment_status"}
+    else:
+        names = {"order_id","tracking_number"} if mode == "add" else {"tracking_number","shipping_status"}
+    return dict(spec,columns=[c for c in spec["columns"] if c["name"] in names or c["name"] in spec["pk"]])
+
+
+class OrderDialog(tk.Toplevel):
+    def __init__(self, master):
+        super().__init__(master)
+        self.title("Create order - one seller per order")
+        self.transient(master)
+        self.grab_set()
+        self.master_app = master
+        self.items = {}
+        rows = master.db.execute("SELECT * FROM Product WHERE approval_status='Approved' AND stock_quantity>0 ORDER BY seller_id,product_id").fetchall()
+        self.products = {f"#{r['product_id']} {r['product_name']} | Seller #{r['seller_id']} | {r['price']} | Stock {r['stock_quantity']}":r['product_id'] for r in rows}
+        self.choice = ttk.Combobox(self,values=list(self.products),state="readonly",width=75)
+        self.choice.pack(padx=12,pady=8)
+        self.qty = ttk.Entry(self); self.qty.insert(0,"1"); self.qty.pack()
+        ttk.Button(self,text="Add / update item",command=self.add).pack(pady=5)
+        self.cart = tk.Listbox(self,width=75,height=8); self.cart.pack(padx=12)
+        ttk.Button(self,text="Clear cart",command=self.clear).pack(pady=5)
+        ttk.Button(self,text="Confirm order",command=self.save).pack(pady=8)
+    def clear(self):
+        self.items.clear(); self.cart.delete(0,"end")
+    def add(self):
+        try:
+            pid=self.products[self.choice.get()]; qty=int(self.qty.get())
+            if qty<=0: raise ValueError()
+        except (KeyError,ValueError):
+            messagebox.showerror("Invalid item","Select a product and positive quantity.",parent=self); return
+        self.items[pid]=qty
+        self.cart.delete(0,"end")
+        for label,p in self.products.items():
+            if p in self.items: self.cart.insert("end",f"{label} x {self.items[p]}")
+    def save(self):
+        try:
+            oid=create_order(self.master_app.db,self.master_app.current_user,self.items)
+        except (ValueError,sqlite3.Error) as exc:
+            messagebox.showerror("Order failed",str(exc),parent=self); return
+        self.master_app.reload(); self.master_app.set_status(f"Order #{oid} created."); self.destroy()
+
 
 class RecordDialog(tk.Toplevel):
     def __init__(self, master, spec, mode, pk_values=None):
         super().__init__(master)
+        if not master.can_write(spec, mode, pk_values):
+            self.destroy()
+            return
         self.master_app = master
-        self.spec = spec
+        self.spec = product_form_spec(spec, master.role) if spec["table"] == "Product" else spec
+        if spec["table"] in ("Payment", "Shipment"):
+            self.spec = transaction_spec(spec, master.role, mode)
+        spec = self.spec
         self.mode = mode
         self.pk_values = pk_values
         self.db = master.db
@@ -947,6 +1348,10 @@ class RecordDialog(tk.Toplevel):
             labels = [""]
             ids = {"": ""}
             for opt in options_for(self.db, self.spec, col, keep):
+                if col["name"] == "order_id" and self.master_app.role in ("Buyer", "Seller"):
+                    owner = "buyer_id" if self.master_app.role == "Buyer" else "seller_id"
+                    if not self.db.execute(f'SELECT 1 FROM "Order" WHERE order_id=? AND {owner}=?', (opt["id"], self.master_app.user_id)).fetchone():
+                        continue
                 label = opt["label"]
                 if label in ids:
                     label = f"{label} (#{opt['id']})"
@@ -962,7 +1367,11 @@ class RecordDialog(tk.Toplevel):
             widget.grid(row=0, column=0, sticky="ew")
             self.readers[col["name"]] = lambda widget=widget, ids=ids: ids.get(widget.get(), "")
         else:
-            widget = ttk.Entry(holder, width=48)
+            widget = ttk.Entry(
+                holder,
+                width=48,
+                show="*" if col["name"] == "password" else ""
+            )
             widget.insert(0, current)
             widget.grid(row=0, column=0, sticky="ew")
             self.readers[col["name"]] = lambda widget=widget: widget.get()
@@ -970,7 +1379,13 @@ class RecordDialog(tk.Toplevel):
             ttk.Label(holder, text=col["hint"], foreground="#5e584f").grid(row=1, column=0, sticky="w")
 
     def save(self):
-        posted = {name: reader().strip() for name, reader in self.readers.items()}
+        if not self.master_app.can_write(self.spec, self.mode, self.pk_values):
+            messagebox.showerror("Access denied", "You cannot modify this table.", parent=self)
+            return
+        posted = {
+            name: reader() if name == "password" else reader().strip()
+            for name, reader in self.readers.items()
+        }
         saved = {}
         if self.mode == "edit":
             row = fetch_row(self.db, self.spec, self.pk_values)
@@ -988,11 +1403,19 @@ class RecordDialog(tk.Toplevel):
             self.error_label.configure(text="\n".join(errors))
             return
         try:
-            if self.mode == "add":
+            if self.spec["table"] == "Product":
+                save_product(self.db, self.master_app.current_user, self.mode, cleaned, self.pk_values)
+            elif self.spec["table"] in ("Payment", "Shipment"):
+                save_transaction(self.db, self.master_app.current_user, self.spec["table"], self.mode, cleaned, self.pk_values)
+            elif self.mode == "add":
                 insert_row(self.db, self.spec, cleaned)
             else:
                 update_row(self.db, self.spec, cleaned, self.pk_values)
             self.db.commit()
+        except ValueError as exc:
+            self.db.rollback()
+            self.error_label.configure(text=str(exc))
+            return
         except sqlite3.IntegrityError as exc:
             self.db.rollback()
             self.error_label.configure(text=friendly_error(exc))
@@ -1002,16 +1425,257 @@ class RecordDialog(tk.Toplevel):
         self.master_app.set_status(f"{self.spec['singular']} {verb}.")
         self.destroy()
 
+class RegisterApp(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
 
-class ShopApp(tk.Tk):
+        self.title("Create Account")
+        self.geometry("450x620")
+        self.resizable(False, False)
+
+        self.transient(parent)
+        self.grab_set()
+
+        ttk.Label(
+            self,
+            text="Create Account",
+            font=("Segoe UI", 22, "bold")
+        ).pack(pady=20)
+
+        self.entries = {}
+
+        for field in ["Full Name", "Email", "Password",
+                    "Phone Number"]:
+
+            ttk.Label(self, text=field).pack()
+
+            entry = ttk.Entry(
+                self,
+                width=40,
+                show="*" if field == "Password" else ""
+            )
+
+            entry.pack(pady=(5, 10))
+            self.entries[field] = entry
+
+        ttk.Label(self, text="Select Role").pack()
+
+        self.role = tk.StringVar(value="Buyer")
+
+        self.role_box = ttk.Combobox(
+            self,
+            textvariable=self.role,
+            values=["Buyer", "Seller"],
+            state="readonly",
+            width=37
+        )
+
+        self.role_box.pack(pady=5)
+
+        self.role_box.bind(
+            "<<ComboboxSelected>>",
+            self.update_role_fields
+        )
+
+        self.role_frame = ttk.Frame(self)
+        self.role_frame.pack(pady=10)
+
+        self.update_role_fields()
+
+        ttk.Button(
+            self,
+            text="Register",
+            command=self.register
+        ).pack(pady=15, ipadx=50, ipady=5)
+
+    def update_role_fields(self, event=None):
+        for widget in self.role_frame.winfo_children():
+            widget.destroy()
+
+        self.role_entries = {}
+
+        if self.role.get() == "Buyer":
+            fields = ["Shipping Address"]
+        else:
+            fields = ["Store Name", "Bank Account Number"]
+
+        for field in fields:
+            ttk.Label(
+                self.role_frame,
+                text=field
+            ).pack()
+
+            entry = ttk.Entry(self.role_frame, width=40)
+            entry.pack(pady=(5, 10))
+
+            self.role_entries[field] = entry
+
+    def register(self):
+        try:
+            register_user(
+                full_name=self.entries["Full Name"].get(),
+                email=self.entries["Email"].get(),
+                password=self.entries["Password"].get(),
+                phone_number=self.entries["Phone Number"].get(),
+                role=self.role.get(),
+                shipping_address=self.get_role_value("Shipping Address"),
+                store_name=self.get_role_value("Store Name"),
+                bank_account_number=self.get_role_value("Bank Account Number")
+            )
+
+            messagebox.showinfo(
+                "Success",
+                "Account registered successfully!",
+                parent=self
+            )
+
+            self.destroy()
+
+        except ValueError as error:
+            messagebox.showerror(
+                "Registration Failed",
+                str(error),
+                parent=self
+            )
+
+        except sqlite3.Error:
+            messagebox.showerror(
+                "Database Error",
+                "Unable to register account.",
+                parent=self
+            )
+
+    def get_role_value(self, field):
+        if field in self.role_entries:
+            return self.role_entries[field].get()
+
+        return ""
+    
+class LoginApp(tk.Tk):
     def __init__(self):
         super().__init__()
+
+        self.title("Online Retail Store - Login")
+        self.geometry("450x400")
+        self.resizable(False, False)
+        self.configure(bg="#f1f5f9")
+
+        self.user = None
+
+        tk.Label(
+            self,
+            text="Online Retail Store",
+            font=("Segoe UI", 22, "bold"),
+            bg="#f1f5f9",
+            fg="#172b45"
+        ).pack(pady=(35, 5))
+
+        tk.Label(
+            self,
+            text="Sign in to your account",
+            font=("Segoe UI", 11),
+            bg="#f1f5f9"
+        ).pack(pady=(0, 25))
+
+        tk.Label(
+            self,
+            text="Email",
+            bg="#f1f5f9"
+        ).pack()
+
+        self.email = ttk.Entry(self, width=40)
+        self.email.pack(pady=(5, 15))
+
+        tk.Label(
+            self,
+            text="Password",
+            bg="#f1f5f9"
+        ).pack()
+
+        self.password = ttk.Entry(
+            self, width=40, show="*"
+        )
+        self.password.pack(pady=(5, 20))
+
+        ttk.Button(
+            self,
+            text="Login",
+            command=self.login
+        ).pack(ipadx=60, ipady=5)
+
+        ttk.Button(
+            self,
+            text="Create Account",
+            command=lambda: RegisterApp(self)
+        ).pack(pady=10, ipadx=35, ipady=5)
+
+        self.bind("<Return>", lambda event: self.login())
+        self.email.focus_set()
+
+    def login(self):
+        email = self.email.get().strip()
+        password = self.password.get()
+
+        if not email or not password:
+            messagebox.showwarning(
+                "Login",
+                "Please enter your email and password."
+            )
+            return
+
+        user = authenticate(email, password)
+
+        if user is None:
+            messagebox.showerror(
+                "Login Failed",
+                "Invalid email or password."
+            )
+            return
+
+        self.user = user
+        self.destroy()
+
+ROLE_PERMISSIONS = {
+    "Buyer": [
+        "Category",
+        "Product",
+        "Order",
+        "Order_item",
+        "Payment",
+        "Shipment"
+    ],
+    "Seller": [
+        "Category",
+        "Product",
+        "Order",
+        "Order_item",
+        "Payment",
+        "Shipment"
+    ],
+    "Administrator": [
+        spec["table"] for spec in TABLES
+    ]
+}
+
+class ShopApp(tk.Tk):
+    def __init__(self, current_user):
+        super().__init__()
+
+        self.current_user = current_user
+        self.user_id = current_user["user_id"]
+        self.role = current_user["user_role"]
+
         ensure_db()
         self.db = connect()
-        self.title("Online Retail")
+        self.title(f"Online Retail - {current_user['full_name']} ({self.role})")
         self.geometry("1080x640")
         self.minsize(760, 480)
-        self.spec = TABLES[0]
+        self.allowed_tables = [
+            spec for spec in TABLES
+            if spec["table"] in ROLE_PERMISSIONS.get(self.role, [])
+        ]
+
+        self.spec = self.allowed_tables[0]
         self.query = ""
         self.build()
         self.reload()
@@ -1037,7 +1701,7 @@ class ShopApp(tk.Tk):
             width=18,
             font=("Segoe UI", 10),
         )
-        for spec in TABLES:
+        for spec in self.allowed_tables:
             self.tables.insert("end", spec["title"])
         self.tables.selection_set(0)
         self.tables.grid(row=0, column=0, sticky="ns")
@@ -1075,7 +1739,8 @@ class ShopApp(tk.Tk):
 
         actions = ttk.Frame(main)
         actions.grid(row=3, column=0, sticky="ew", pady=(8, 0))
-        ttk.Button(actions, text="Add", command=self.add_record).grid(row=0, column=0, padx=(0, 6))
+        self.add_btn = ttk.Button(actions, text="Add", command=self.add_record)
+        self.add_btn.grid(row=0, column=0, padx=(0, 6))        
         self.edit_btn = ttk.Button(actions, text="Edit", command=self.edit_record)
         self.delete_btn = ttk.Button(actions, text="Delete", command=self.delete_record)
         self.edit_btn.grid(row=0, column=1, padx=(0, 6))
@@ -1087,7 +1752,7 @@ class ShopApp(tk.Tk):
         picked = self.tables.curselection()
         if not picked:
             return
-        spec = TABLES[picked[0]]
+        spec = self.allowed_tables[picked[0]]
         if spec is self.spec:
             return
         self.spec = spec
@@ -1106,7 +1771,9 @@ class ShopApp(tk.Tk):
 
     def reload(self):
         spec = self.spec
-        rows, total = list_rows(self.db, spec, self.query)
+        rows, total = list_rows(
+        self.db, spec, self.query, self.current_user
+        )
         self.heading.configure(text=spec["title"])
         self.tree.delete(*self.tree.get_children())
         self.tree["columns"] = [col["name"] for col in spec["columns"]]
@@ -1123,10 +1790,39 @@ class ShopApp(tk.Tk):
             self.set_status(f"{total} rows")
         self.update_buttons()
 
+    def can_write(self, spec, mode, pk_values=None):
+        table = spec["table"]
+        if table not in ROLE_PERMISSIONS.get(self.role, []):
+            return False
+        if table == "Product":
+            if self.role == "Administrator":
+                return mode == "edit"
+            if self.role == "Seller":
+                if mode == "add":
+                    return True
+                if mode == "edit" and pk_values:
+                    row = fetch_row(self.db, TABLE_BY_KEY["products"], pk_values)
+                    return row is not None and row["seller_id"] == self.user_id
+            return False
+        if table == "Order":
+            return self.role == "Buyer" and mode == "add"
+        if table == "Order_item":
+            return False
+        if table == "Payment":
+            return (self.role == "Buyer" and mode == "add") or (self.role == "Administrator" and mode == "edit")
+        if table == "Shipment":
+            if self.role != "Seller": return False
+            if mode == "add": return True
+            if mode == "edit" and pk_values:
+                return self.db.execute('SELECT 1 FROM Shipment s JOIN "Order" o ON s.order_id=o.order_id WHERE s.shipping_id=? AND o.seller_id=?', (pk_values[0],self.user_id)).fetchone() is not None
+            return False
+        return self.role == "Administrator" and table == "Category"
+
     def update_buttons(self):
-        selected = bool(self.tree.selection())
-        self.edit_btn.state(["!disabled"] if selected and can_edit(self.spec) else ["disabled"])
-        self.delete_btn.state(["!disabled"] if selected else ["disabled"])
+        pk = self.selected_pk()
+        self.add_btn.state(["!disabled"] if self.can_write(self.spec, "add") else ["disabled"])
+        self.edit_btn.state(["!disabled"] if pk and can_edit(self.spec) and self.can_write(self.spec, "edit", pk) else ["disabled"])
+        self.delete_btn.state(["!disabled"] if pk and self.can_write(self.spec, "delete", pk) else ["disabled"])
 
     def selected_pk(self):
         picked = self.tree.selection()
@@ -1135,7 +1831,12 @@ class ShopApp(tk.Tk):
         return parse_pk(self.spec, picked[0])
 
     def add_record(self):
-        RecordDialog(self, self.spec, "add")
+        if not self.can_write(self.spec, "add"):
+            return
+        if self.spec["table"] == "Order":
+            OrderDialog(self)
+        else:
+            RecordDialog(self, self.spec, "add")
 
     def on_double_click(self, event):
         if self.tree.identify_region(event.x, event.y) != "cell":
@@ -1143,6 +1844,8 @@ class ShopApp(tk.Tk):
         self.edit_record()
 
     def edit_record(self):
+        if not self.can_write(self.spec, "edit", self.selected_pk()):
+            return
         if not can_edit(self.spec):
             return
         pk_values = self.selected_pk()
@@ -1151,6 +1854,8 @@ class ShopApp(tk.Tk):
         RecordDialog(self, self.spec, "edit", pk_values)
 
     def delete_record(self):
+        if not self.can_write(self.spec, "delete", self.selected_pk()):
+            return
         pk_values = self.selected_pk()
         if pk_values is None:
             return
@@ -1183,4 +1888,11 @@ class ShopApp(tk.Tk):
 
 
 if __name__ == "__main__":
-    ShopApp().mainloop()
+    ensure_db()
+
+    login_app = LoginApp()
+    login_app.mainloop()
+
+    if login_app.user is not None:
+        app = ShopApp(login_app.user)
+        app.mainloop()
